@@ -550,6 +550,11 @@ static void ApplyFrankEnvironmentDefaults() {
 	    {"KYTY_HOST_ZONES", "1"},
 	    // Repeated syncs of a range with no page changed skip the tracker walk (37-52 % skipped).
 	    {"KYTY_SYNC_SKIP", "1"},
+	    // Not KYTY_HOT_PAGES: tried 2026-10-27 against 100-145 thousand protections a second (one
+	    // host call each) in the 2 MB regions the game rewrites every frame (0x12c0000000-
+	    // 0x12c4800000, 0x11f0c00000). Protections fell to 24-51 thousand, but readbacks went from
+	    // ~1.5 to 3.5-4.8 ms each (the BDA walk visits every CPU-dirty region with it, BdaTouched
+	    // off) and the player saw glitches all the time (stale per-frame data within a generation).
 	};
 	for (const auto& [name, value]: Defaults) {
 		if (std::getenv(name) == nullptr) {

@@ -1,7 +1,8 @@
 // KYTY_FPS_LOG: heap allocations per second, next to the frame rate ([alloc] lines, renderDoc.cpp).
 // Every C++ allocation of the process goes through these replacements of the global operator new
 // and delete; they count into per-thread slots (a relaxed add on a line no other thread writes)
-// and use malloc and free as the default ones do.
+// and use malloc and free as the default ones do, or mimalloc (CMake KYTY_MIMALLOC): the Windows
+// heap was 5-7 % of the GPU thread in Wolverine's jungle, 2026-10-27.
 
 #include <atomic>
 #include <cstddef>
@@ -11,10 +12,29 @@
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
+#if defined(KYTY_MIMALLOC)
+#include <mimalloc.h>
+#endif
 
 namespace Libs::Graphics {
 
 namespace {
+
+inline void* PlainAllocate(std::size_t size) {
+#if defined(KYTY_MIMALLOC)
+	return mi_malloc(size);
+#else
+	return std::malloc(size);
+#endif
+}
+
+inline void PlainFree(void* p) {
+#if defined(KYTY_MIMALLOC)
+	mi_free(p);
+#else
+	std::free(p);
+#endif
+}
 struct alignas(64) AllocSlot {
 	std::atomic<uint64_t> count {0};
 };
@@ -31,7 +51,7 @@ inline void CountAlloc() {
 void* Allocate(std::size_t size) {
 	CountAlloc();
 	for (;;) {
-		if (void* p = std::malloc(size != 0 ? size : 1); p != nullptr) {
+		if (void* p = PlainAllocate(size != 0 ? size : 1); p != nullptr) {
 			return p;
 		}
 		if (auto handler = std::get_new_handler(); handler != nullptr) {
@@ -46,7 +66,9 @@ void* AllocateAligned(std::size_t size, std::align_val_t alignment) {
 	CountAlloc();
 	const auto align = static_cast<std::size_t>(alignment);
 	for (;;) {
-#if defined(_WIN32)
+#if defined(KYTY_MIMALLOC)
+		void* p = mi_malloc_aligned(size != 0 ? size : 1, align);
+#elif defined(_WIN32)
 		void* p = _aligned_malloc(size != 0 ? size : 1, align);
 #else
 		void* p = std::aligned_alloc(align, ((size != 0 ? size : 1) + align - 1) / align * align);
@@ -63,7 +85,9 @@ void* AllocateAligned(std::size_t size, std::align_val_t alignment) {
 }
 
 void FreeAligned(void* p) {
-#if defined(_WIN32)
+#if defined(KYTY_MIMALLOC)
+	mi_free(p);
+#elif defined(_WIN32)
 	_aligned_free(p);
 #else
 	std::free(p);
@@ -84,6 +108,7 @@ uint64_t AllocCountTotal() {
 using Libs::Graphics::Allocate;
 using Libs::Graphics::AllocateAligned;
 using Libs::Graphics::FreeAligned;
+using Libs::Graphics::PlainFree;
 
 void* operator new(std::size_t size) { return Allocate(size); }
 void* operator new[](std::size_t size) { return Allocate(size); }
@@ -97,12 +122,12 @@ void* operator new(std::size_t size, std::align_val_t alignment, const std::noth
 void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
 	return AllocateAligned(size, alignment);
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { PlainFree(p); }
+void operator delete[](void* p) noexcept { PlainFree(p); }
+void operator delete(void* p, std::size_t) noexcept { PlainFree(p); }
+void operator delete[](void* p, std::size_t) noexcept { PlainFree(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { PlainFree(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { PlainFree(p); }
 void operator delete(void* p, std::align_val_t) noexcept { FreeAligned(p); }
 void operator delete[](void* p, std::align_val_t) noexcept { FreeAligned(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { FreeAligned(p); }

@@ -49,6 +49,12 @@ public:
 	void DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size);
 	template <typename T>
 	[[nodiscard]] T ReadLabel(const volatile T* address) const;
+	// A RELEASE_MEM GPU timestamp holds the clock of when this thread parsed the packet, which times
+	// command parsing, not the GPU. KYTY_GPU_TS_AT_COMPLETION=1 writes it again once the host GPU has
+	// executed the work recorded before it, with the clock read then, so a title that sizes its frames
+	// from GPU timestamps (dynamic resolution) sees how long the GPU takes. GPU thread.
+	[[nodiscard]] static bool TimestampsAtCompletion();
+	void DeferTimestampWrite(uint64_t address);
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> draw_commands,

@@ -294,6 +294,26 @@ void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size) 
 	});
 }
 
+bool GuestGpu::TimestampsAtCompletion() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPU_TS_AT_COMPLETION");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+void GuestGpu::DeferTimestampWrite(uint64_t address) {
+	EXIT_IF(!IsGpuThread());
+	// The clock is read on the scheduler's priority thread when the work completes; the write goes
+	// back to the GPU thread, as for labels.
+	m_renderer.GetCommandScheduler().DeferPriorityOperation([this, address] {
+		const auto value = Sync::ReadReferenceClock();
+		(void)TrySendCommand([address, value] {
+			std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
+		});
+	});
+}
+
 template <typename T>
 T GuestGpu::ReadLabel(const volatile T* address) const {
 	if (!m_pending_labels.empty()) {
@@ -2388,6 +2408,24 @@ void CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_
 	                                      static_cast<int>(display_buffer_index));
 }
 
+// The GPU clock a RELEASE_MEM timestamp gives the guest. It is read when this thread parses the
+// packet, not when the GPU reaches it, so a title that sizes its frames from GPU timestamps (dynamic
+// resolution) measures how fast commands are parsed, not how long the GPU takes.
+// KYTY_GPU_TS_SCALE=<factor>: these timestamps advance <factor> times faster than the reference
+// clock from the first one on (a probe: a title that scales its resolution then renders less).
+static uint64_t GuestGpuTimestamp() {
+	static const double scale = [] {
+		const char* value = std::getenv("KYTY_GPU_TS_SCALE");
+		return value != nullptr ? std::strtod(value, nullptr) : 1.0;
+	}();
+	const auto now = Sync::ReadReferenceClock();
+	if (scale == 1.0) {
+		return now;
+	}
+	static const uint64_t base = now;
+	return base + static_cast<uint64_t>(static_cast<double>(now - base) * scale);
+}
+
 template <typename T>
 void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_write_dest,
                                         uint32_t eop_event_type, uint32_t cache_action,
@@ -2498,7 +2536,11 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 				}
 			} else {
 				if (event_write_source == 0x04) {
-					value = Sync::ReadReferenceClock();
+					value = GuestGpuTimestamp();
+					if (!with_interrupt && GuestGpu::TimestampsAtCompletion()) {
+						m_renderer.GetGpu().DeferTimestampWrite(
+						    reinterpret_cast<uint64_t>(dst_gpu_addr));
+					}
 				}
 				auto write64 = [&](bool with_writeback) {
 					auto* dst = static_cast<uint64_t*>(dst_gpu_addr);

@@ -1,0 +1,583 @@
+diff --git a/3rdparty/CMakeLists.txt b/3rdparty/CMakeLists.txt
+index efbeefb..21e80b1 100644
+--- a/3rdparty/CMakeLists.txt
++++ b/3rdparty/CMakeLists.txt
+@@ -215,3 +215,12 @@ endif()
+ if (CLANG AND MSVC)
+ add_subdirectory(winpthread)
+ endif()
++
++if (KYTY_MIMALLOC)
++	set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
++	set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
++	set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
++	set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
++	set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
++	add_subdirectory(mimalloc EXCLUDE_FROM_ALL)
++endif()
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 40e6515..dcf0c19 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -190,6 +190,11 @@ if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
+ endif()
+ 
+ option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
++# The emulator's C++ new/delete from mimalloc (3rdparty/mimalloc; main.cpp includes
++# mimalloc-new-delete.h). The GPU thread allocates per draw and dispatch, and the Windows heap was
++# 5-7 % of it in Wolverine's jungle (2026-10-27). malloc/free and the guest's own heaps are left as
++# they are.
++option(KYTY_MIMALLOC "Use mimalloc for the emulator's C++ new/delete" ON)
+ 
+ config_compiler_and_linker()
+ 
+@@ -940,6 +945,10 @@ endif()
+ 
+ add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+ configure_macos_guest_address_space(kyty_emulator)
++if (KYTY_MIMALLOC)
++	target_link_libraries(kyty_emulator mimalloc-static)
++	target_compile_definitions(kyty_emulator PRIVATE KYTY_MIMALLOC=1)
++endif()
+ 
+ set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
+ add_custom_target(kyty_trophy_sound
+diff --git a/src/graphics/allocStats.cpp b/src/graphics/allocStats.cpp
+index 4c13d54..cbca23e 100644
+--- a/src/graphics/allocStats.cpp
++++ b/src/graphics/allocStats.cpp
+@@ -1,7 +1,8 @@
+ // KYTY_FPS_LOG: heap allocations per second, next to the frame rate ([alloc] lines, renderDoc.cpp).
+ // Every C++ allocation of the process goes through these replacements of the global operator new
+ // and delete; they count into per-thread slots (a relaxed add on a line no other thread writes)
+-// and use malloc and free as the default ones do.
++// and use malloc and free as the default ones do, or mimalloc (CMake KYTY_MIMALLOC): the Windows
++// heap was 5-7 % of the GPU thread in Wolverine's jungle, 2026-10-27.
+ 
+ #include <atomic>
+ #include <cstddef>
+@@ -11,10 +12,29 @@
+ #if defined(_WIN32)
+ #include <malloc.h>
+ #endif
++#if defined(KYTY_MIMALLOC)
++#include <mimalloc.h>
++#endif
+ 
+ namespace Libs::Graphics {
+ 
+ namespace {
++
++inline void* PlainAllocate(std::size_t size) {
++#if defined(KYTY_MIMALLOC)
++	return mi_malloc(size);
++#else
++	return std::malloc(size);
++#endif
++}
++
++inline void PlainFree(void* p) {
++#if defined(KYTY_MIMALLOC)
++	mi_free(p);
++#else
++	std::free(p);
++#endif
++}
+ struct alignas(64) AllocSlot {
+ 	std::atomic<uint64_t> count {0};
+ };
+@@ -31,7 +51,7 @@ inline void CountAlloc() {
+ void* Allocate(std::size_t size) {
+ 	CountAlloc();
+ 	for (;;) {
+-		if (void* p = std::malloc(size != 0 ? size : 1); p != nullptr) {
++		if (void* p = PlainAllocate(size != 0 ? size : 1); p != nullptr) {
+ 			return p;
+ 		}
+ 		if (auto handler = std::get_new_handler(); handler != nullptr) {
+@@ -46,7 +66,9 @@ void* AllocateAligned(std::size_t size, std::align_val_t alignment) {
+ 	CountAlloc();
+ 	const auto align = static_cast<std::size_t>(alignment);
+ 	for (;;) {
+-#if defined(_WIN32)
++#if defined(KYTY_MIMALLOC)
++		void* p = mi_malloc_aligned(size != 0 ? size : 1, align);
++#elif defined(_WIN32)
+ 		void* p = _aligned_malloc(size != 0 ? size : 1, align);
+ #else
+ 		void* p = std::aligned_alloc(align, ((size != 0 ? size : 1) + align - 1) / align * align);
+@@ -63,7 +85,9 @@ void* AllocateAligned(std::size_t size, std::align_val_t alignment) {
+ }
+ 
+ void FreeAligned(void* p) {
+-#if defined(_WIN32)
++#if defined(KYTY_MIMALLOC)
++	mi_free(p);
++#elif defined(_WIN32)
+ 	_aligned_free(p);
+ #else
+ 	std::free(p);
+@@ -84,6 +108,7 @@ uint64_t AllocCountTotal() {
+ using Libs::Graphics::Allocate;
+ using Libs::Graphics::AllocateAligned;
+ using Libs::Graphics::FreeAligned;
++using Libs::Graphics::PlainFree;
+ 
+ void* operator new(std::size_t size) { return Allocate(size); }
+ void* operator new[](std::size_t size) { return Allocate(size); }
+@@ -97,12 +122,12 @@ void* operator new(std::size_t size, std::align_val_t alignment, const std::noth
+ void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+ 	return AllocateAligned(size, alignment);
+ }
+-void operator delete(void* p) noexcept { std::free(p); }
+-void operator delete[](void* p) noexcept { std::free(p); }
+-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+-void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+-void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
++void operator delete(void* p) noexcept { PlainFree(p); }
++void operator delete[](void* p) noexcept { PlainFree(p); }
++void operator delete(void* p, std::size_t) noexcept { PlainFree(p); }
++void operator delete[](void* p, std::size_t) noexcept { PlainFree(p); }
++void operator delete(void* p, const std::nothrow_t&) noexcept { PlainFree(p); }
++void operator delete[](void* p, const std::nothrow_t&) noexcept { PlainFree(p); }
+ void operator delete(void* p, std::align_val_t) noexcept { FreeAligned(p); }
+ void operator delete[](void* p, std::align_val_t) noexcept { FreeAligned(p); }
+ void operator delete(void* p, std::size_t, std::align_val_t) noexcept { FreeAligned(p); }
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 7f8e0dc..7348087 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -294,6 +294,26 @@ void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size)
+ 	});
+ }
+ 
++bool GuestGpu::TimestampsAtCompletion() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_GPU_TS_AT_COMPLETION");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++void GuestGpu::DeferTimestampWrite(uint64_t address) {
++	EXIT_IF(!IsGpuThread());
++	// The clock is read on the scheduler's priority thread when the work completes; the write goes
++	// back to the GPU thread, as for labels.
++	m_renderer.GetCommandScheduler().DeferPriorityOperation([this, address] {
++		const auto value = Sync::ReadReferenceClock();
++		(void)TrySendCommand([address, value] {
++			std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
++		});
++	});
++}
++
+ template <typename T>
+ T GuestGpu::ReadLabel(const volatile T* address) const {
+ 	if (!m_pending_labels.empty()) {
+@@ -2388,6 +2408,24 @@ void CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_
+ 	                                      static_cast<int>(display_buffer_index));
+ }
+ 
++// The GPU clock a RELEASE_MEM timestamp gives the guest. It is read when this thread parses the
++// packet, not when the GPU reaches it, so a title that sizes its frames from GPU timestamps (dynamic
++// resolution) measures how fast commands are parsed, not how long the GPU takes.
++// KYTY_GPU_TS_SCALE=<factor>: these timestamps advance <factor> times faster than the reference
++// clock from the first one on (a probe: a title that scales its resolution then renders less).
++static uint64_t GuestGpuTimestamp() {
++	static const double scale = [] {
++		const char* value = std::getenv("KYTY_GPU_TS_SCALE");
++		return value != nullptr ? std::strtod(value, nullptr) : 1.0;
++	}();
++	const auto now = Sync::ReadReferenceClock();
++	if (scale == 1.0) {
++		return now;
++	}
++	static const uint64_t base = now;
++	return base + static_cast<uint64_t>(static_cast<double>(now - base) * scale);
++}
++
+ template <typename T>
+ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_write_dest,
+                                         uint32_t eop_event_type, uint32_t cache_action,
+@@ -2498,7 +2536,11 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
+ 				}
+ 			} else {
+ 				if (event_write_source == 0x04) {
+-					value = Sync::ReadReferenceClock();
++					value = GuestGpuTimestamp();
++					if (!with_interrupt && GuestGpu::TimestampsAtCompletion()) {
++						m_renderer.GetGpu().DeferTimestampWrite(
++						    reinterpret_cast<uint64_t>(dst_gpu_addr));
++					}
+ 				}
+ 				auto write64 = [&](bool with_writeback) {
+ 					auto* dst = static_cast<uint64_t*>(dst_gpu_addr);
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index d812339..783b6a6 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -49,6 +49,12 @@ public:
+ 	void DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size);
+ 	template <typename T>
+ 	[[nodiscard]] T ReadLabel(const volatile T* address) const;
++	// A RELEASE_MEM GPU timestamp holds the clock of when this thread parsed the packet, which times
++	// command parsing, not the GPU. KYTY_GPU_TS_AT_COMPLETION=1 writes it again once the host GPU has
++	// executed the work recorded before it, with the clock read then, so a title that sizes its frames
++	// from GPU timestamps (dynamic resolution) sees how long the GPU takes. GPU thread.
++	[[nodiscard]] static bool TimestampsAtCompletion();
++	void DeferTimestampWrite(uint64_t address);
+ 
+ 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
+ 	void Submit(std::span<const uint32_t> draw_commands,
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 4360ceb..24eb28f 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -60,6 +60,8 @@ struct GraphicContext {
+ 	bool                               calibrated_timestamps_enabled         = false;
+ 	bool                               device_fault_enabled                  = false;
+ 	bool                               shader_device_clock_enabled           = false;
++	// KYTY_VRS_HASHES (shaders.cpp): VK_KHR_fragment_shading_rate with per-pipeline rates.
++	bool                               pipeline_shading_rate_enabled         = false;
+ 	bool                               compute_subgroup_size_control_enabled = false;
+ 	// subgroupSizeControl is enabled: the device has more than one subgroup size.
+ 	bool                               subgroup_size_control_enabled         = false;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 9d76385..05a0adb 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -90,6 +90,33 @@ constexpr uint64_t AliasFramesBeforeRemoval = 4;
+ 	return true;
+ }
+ 
++// HashGuestBacking's hash of bytes already in host memory (the collector's staging copy).
++[[nodiscard]] uint64_t HashBytes(const uint8_t* bytes, uint64_t size) {
++	constexpr uint64_t Chunk = 64 * 1024;
++	uint64_t           seed  = 0;
++	for (uint64_t done = 0; done < size;) {
++		const auto part = std::min(size - done, Chunk);
++		seed            = XXH3_64bits_withSeed(bytes + done, static_cast<size_t>(part), seed);
++		done += part;
++	}
++	return seed;
++}
++
++// The collector copies and hashes an evicted image's guest bytes (a full pass each, up to 256 MB a
++// frame under memory pressure) with the cache lock released: a guest write fault takes that lock,
++// and on a 16 GB card the game's two busiest threads spun on it for 13-14 % of their time while
++// the copy ran (2026-10-27). The image is checked again once the lock is back: a write that
++// landed meanwhile left it CPU-dirty, and the eviction is dropped. The hash is taken from the copy,
++// so it covers exactly the bytes the write-back publishes, and the guest is read once instead of
++// twice. KYTY_GC_UNLOCKED_READS=0 copies and hashes under the lock again.
++[[nodiscard]] bool GcUnlockedReads() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_GC_UNLOCKED_READS");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
+ [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
+                                   vk::ClearColorValue& clear) {
+ 	const auto& metadata = desc.info.metadata;
+@@ -2204,17 +2231,34 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicting,
+ 		}
+ 		ring.Commit();
+ 	}
+-	if (!LibKernel::Memory::TryReadBacking(range.address, mapped, range.size)) {
+-		return false;
+-	}
+ 	const bool guard      = evicting && EvictWriteBackGuard();
+ 	uint64_t   guest_hash = 0;
+-	if (guard && !HashGuestBacking(range.address, range.size, guest_hash)) {
+-		return false;
++	auto*      target     = &image;
++	if (evicting && GcUnlockedReads()) {
++		// The collector holds m_lock (RunGarbageCollector) and is the only thread that frees images.
++		m_lock.unlock();
++		const bool read = LibKernel::Memory::TryReadBacking(range.address, mapped, range.size);
++		if (read && guard) {
++			guest_hash = HashBytes(mapped, range.size);
++		}
++		m_lock.lock();
++		target = m_slot_images.try_get(id);
++		if (!read || target == nullptr || !target->registered ||
++		    target->info.data.address != range.address || target->info.data.size != range.size ||
++		    !target->SafeToDownload()) {
++			return false;
++		}
++	} else {
++		if (!LibKernel::Memory::TryReadBacking(range.address, mapped, range.size)) {
++			return false;
++		}
++		if (guard && !HashGuestBacking(range.address, range.size, guest_hash)) {
++			return false;
++		}
+ 	}
+ 	download->Flush(offset, range.size);
+ 
+-	DownloadImage(image, *download, offset, range.size, std::move(transfer));
++	DownloadImage(*target, *download, offset, range.size, std::move(transfer));
+ 	vk::BufferMemoryBarrier barrier {};
+ 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
+ 	                        vk::AccessFlagBits::eShaderWrite;
+@@ -2636,6 +2680,11 @@ void TextureCache::RunGarbageCollector() {
+ 					g_gc_skip.gpu_download++;
+ 					continue;
+ 				}
++				// DownloadImageMemory can release m_lock while it reads the guest (GcUnlockedReads).
++				owner = m_slot_images.try_get(id);
++				if (owner == nullptr) {
++					continue;
++				}
+ 				if (safe && owner->info.IsTiled()) {
+ 					m_gc_written_back_bytes_frame += owner->info.data.size;
+ 					g_gc_skip.written_back++;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 8297c0b..15c185f 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -67,6 +67,46 @@ bool ShaderFailureNonFatal() {
+ 
+ namespace {
+ 
++// Switches only the SPIR-V emitter reads. A source entry's key records them as unset, a permutation
++// entry's key (built on the full session key) with their values, so a shader translated under one
++// value is not translated again under another: the translation is the expensive half (~85 ms a
++// compute shader, on the GPU thread). KYTY_DENORM_FLUSH=0 had made every source a miss after
++// sessions with the default, and every first draw of a shader stalled again (2026-10-27).
++constexpr std::string_view EmitterOnlySwitches[] = {"KYTY_DENORM_FLUSH"};
++
++void AppendSwitch(std::vector<uint8_t>& bytes, std::string_view name, std::string_view value) {
++	const uint64_t name_size  = name.size();
++	const uint64_t value_size = value.size();
++	const auto*    name_bytes = reinterpret_cast<const uint8_t*>(&name_size);
++	bytes.insert(bytes.end(), name_bytes, name_bytes + sizeof(name_size));
++	bytes.insert(bytes.end(), name.begin(), name.end());
++	bytes.push_back(1u);
++	const auto* value_bytes = reinterpret_cast<const uint8_t*>(&value_size);
++	bytes.insert(bytes.end(), value_bytes, value_bytes + sizeof(value_size));
++	bytes.insert(bytes.end(), value.begin(), value.end());
++}
++
++// ShaderDiskCache::SessionKey's bytes with the emitter-only switches as SessionKey writes an unset
++// one: [name size][name][0] instead of [name size][name][1][value size][value].
++std::vector<uint8_t> SourceSessionKey(std::vector<uint8_t> key) {
++	for (const auto name: EmitterOnlySwitches) {
++		const char* value = std::getenv(std::string(name).c_str());
++		if (value == nullptr) {
++			continue;
++		}
++		std::vector<uint8_t> set;
++		AppendSwitch(set, name, value);
++		const auto found = std::search(key.begin(), key.end(), set.begin(), set.end());
++		if (found == key.end()) {
++			continue;
++		}
++		const auto flag = (found - key.begin()) + static_cast<ptrdiff_t>(sizeof(uint64_t) + name.size());
++		key.erase(key.begin() + flag, key.begin() + (found - key.begin()) + static_cast<ptrdiff_t>(set.size()));
++		key.insert(key.begin() + flag, uint8_t {0});
++	}
++	return key;
++}
++
+ uint8_t RemapSourceAlphaFactor(uint8_t factor) {
+ 	switch (static_cast<Prospero::BlendFactor>(factor)) {
+ 		case Prospero::BlendFactor::kSrcAlpha:
+@@ -1470,7 +1510,8 @@ struct PipelineCache::ProgramCache {
+ 	                    const InputInfo& input_info) {
+ 		if (disk_session_key.empty()) {
+ 			// Built at first use: the device layer has set the emitter's switches by then.
+-			disk_session_key = ShaderDiskCache::SessionKey(disk_session);
++			disk_full_session_key = ShaderDiskCache::SessionKey(disk_session);
++			disk_session_key      = SourceSessionKey(disk_full_session_key);
+ 		}
+ 		ShaderDiskCache::ByteWriter writer;
+ 		writer.bytes.reserve(disk_session_key.size() + code.size_bytes() +
+@@ -1513,6 +1554,23 @@ struct PipelineCache::ProgramCache {
+ 		key = std::move(writer.bytes);
+ 	}
+ 
++	// A permutation key is built on the full session key (SourceSessionKey: the source key leaves
++	// the emitter-only switches unset).
++	void BuildDiskPermutationKey(std::vector<uint8_t>& key, std::span<const uint8_t> source_key,
++	                             const ShaderRecompiler::IR::ResourceSpecialization& specialization,
++	                             uint32_t push_data_cursor) const {
++		if (disk_full_session_key == disk_session_key) {
++			BuildPermutationKey(key, source_key, specialization, push_data_cursor);
++			return;
++		}
++		std::vector<uint8_t> full;
++		full.reserve(disk_full_session_key.size() + source_key.size() - disk_session_key.size());
++		full.insert(full.end(), disk_full_session_key.begin(), disk_full_session_key.end());
++		full.insert(full.end(), source_key.begin() + static_cast<ptrdiff_t>(disk_session_key.size()),
++		            source_key.end());
++		BuildPermutationKey(key, full, specialization, push_data_cursor);
++	}
++
+ 	// Stores a fresh entry; in verify mode compares it with the cached one first (`cached`, empty
+ 	// when there was none) and stores it only when they differ.
+ 	void StoreEntry(bool source, uint64_t hash, std::span<const uint8_t> key,
+@@ -2012,8 +2070,8 @@ struct PipelineCache::ProgramCache {
+ 				}
+ 			}
+ 			if (entry != nullptr) {
+-				BuildPermutationKey(permutation_key, source_key, entry->second.specialization,
+-				                    push_data_cursor);
++				BuildDiskPermutationKey(permutation_key, source_key, entry->second.specialization,
++				                        push_data_cursor);
+ 				std::vector<uint8_t>               payload;
+ 				ShaderDiskCache::PermutationRecord record;
+ 				if (!disk->Load(permutation_key, payload)) {
+@@ -2119,8 +2177,8 @@ struct PipelineCache::ProgramCache {
+ 				return ShaderProgram {};
+ 			}
+ 			if (disk != nullptr) {
+-				BuildPermutationKey(permutation_key, source_key, entry->second.specialization,
+-				                    push_data_cursor);
++				BuildDiskPermutationKey(permutation_key, source_key, entry->second.specialization,
++				                        push_data_cursor);
+ 				if (disk_verify) {
+ 					std::vector<uint8_t> payload;
+ 					if (disk->Load(permutation_key, payload)) {
+@@ -2374,6 +2432,7 @@ struct PipelineCache::ProgramCache {
+ 	// The shader disk cache (null when off) and its session key, built at first use.
+ 	ShaderDiskCache::SessionInfo                                disk_session;
+ 	std::vector<uint8_t>                                        disk_session_key;
++	std::vector<uint8_t>                                        disk_full_session_key;
+ 	bool                                                        disk_verify  = false;
+ 	uint64_t                                                    disk_lookups = 0;
+ 	std::unique_ptr<ShaderDiskCache::Store>                     disk;
+@@ -2870,8 +2929,13 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+ 	InitializeDriverCache();
+ 	if (g_async_pipelines) {
+-		const auto threads = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
+-		m_compiler         = std::make_unique<PipelineCompiler>(threads);
++		// KYTY_PIPELINE_THREADS=<n>: a new area brings dozens of pipelines at once and the driver
++		// compiles each on one thread, so a CPU with many cores clears the backlog sooner with more.
++		const char* value   = std::getenv("KYTY_PIPELINE_THREADS");
++		const auto  threads = value != nullptr
++		                          ? std::max<uint32_t>(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u)
++		                          : std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
++		m_compiler          = std::make_unique<PipelineCompiler>(threads);
+ 		PipelineCacheLog("Vulkan pipelines: compiled on {} worker threads (wait {} ms)", threads,
+ 		                 g_pipeline_wait.count());
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 1411e81..473416b 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -148,6 +148,7 @@ struct GraphicsPipelineBuild {
+ 	vk::PipelineTessellationStateCreateInfo                               tessellation {};
+ 	PipelineRenderingState                                                rendering;
+ 	vk::PipelineRenderingCreateInfo                                       rendering_info {};
++	vk::PipelineFragmentShadingRateStateCreateInfoKHR                     shading_rate {};
+ 	vk::GraphicsPipelineCreateInfo                                        pipeline_info {};
+ 	uint64_t                                                              vs_hash = 0;
+ 	uint64_t                                                              ps_hash = 0;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index d33ae8d..904a294 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -167,6 +167,44 @@ static bool DisableOptimizationFor(uint64_t shader_hash) {
+ 	return std::ranges::find(hashes, shader_hash) != hashes.end();
+ }
+ 
++// KYTY_VRS_HASHES="hash,...": pipelines whose pixel shader is listed shade one invocation per
++// KYTY_VRS_RATE block of pixels (2x2 by default, or 1x2, 2x1, 2x4, 4x2, 4x4). Meant for a full-screen
++// pass whose translation costs far more than the original, because the predicated code runs every
++// branch for every pixel (Wolverine's swamp water, 0x283e883115bc9cd7: 19 ms of a 47 ms frame).
++static bool CoarseShadingFor(uint64_t shader_hash) {
++	static const std::vector<uint64_t> hashes = [] {
++		std::vector<uint64_t> result;
++		if (const char* value = std::getenv("KYTY_VRS_HASHES"); value != nullptr) {
++			std::string list(value);
++			size_t      start = 0;
++			while (start < list.size()) {
++				const auto end = std::min(list.find(',', start), list.size());
++				if (end > start) {
++					result.push_back(std::strtoull(list.substr(start, end - start).c_str(), nullptr, 16));
++				}
++				start = end + 1;
++			}
++		}
++		return result;
++	}();
++	return std::ranges::find(hashes, shader_hash) != hashes.end();
++}
++
++static vk::Extent2D CoarseShadingRate() {
++	static const vk::Extent2D rate = [] {
++		unsigned width  = 2;
++		unsigned height = 2;
++		if (const char* value = std::getenv("KYTY_VRS_RATE"); value != nullptr) {
++			if (std::sscanf(value, "%ux%u", &width, &height) != 2) {
++				width  = 2;
++				height = 2;
++			}
++		}
++		return vk::Extent2D {width, height};
++	}();
++	return rate;
++}
++
+ // IDK: maybe we can remove it?
+ constexpr uint8_t kTemporaryVertexAttribFormat113 =
+     static_cast<uint8_t>(Prospero::VertexAttribFormat::k16_16SInt);
+@@ -766,6 +804,15 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
+ 		     " built without optimization\n",
+ 		     vs_input_info.stage.program->shader_hash, ps_hash);
+ 	}
++	if (graphics.pipeline_shading_rate_enabled && ps_hash != 0 && CoarseShadingFor(ps_hash)) {
++		build.shading_rate.fragmentSize = CoarseShadingRate();
++		build.shading_rate.pNext        = const_cast<void*>(pipeline_info.pNext);
++		pipeline_info.pNext             = &build.shading_rate;
++		LOGF("PipelineTrace: graphics pipeline VS=0x%016" PRIx64 " PS=0x%016" PRIx64
++		     " shades at %ux%u\n",
++		     build.vs_hash, ps_hash, build.shading_rate.fragmentSize.width,
++		     build.shading_rate.fragmentSize.height);
++	}
+ 
+ 	if (graphics_debug_dump_enabled()) {
+ 		LOGF("PipelineTrace: vkCreateGraphicsPipelines begin VS=%" PRIu64 " PS=%" PRIu64
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 4f5926f..b2b3192 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -816,6 +816,21 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		maintenance8.pNext = const_cast<void*>(create_info.pNext);
+ 		create_info.pNext = &maintenance8;
+ 	}
++	vk::PhysicalDeviceFragmentShadingRateFeaturesKHR shading_rate {};
++	if (HasExtension(device_extensions, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
++		vk::PhysicalDeviceFragmentShadingRateFeaturesKHR supported_rate {};
++		vk::PhysicalDeviceFeatures2                      rate_query {};
++		rate_query.pNext = &supported_rate;
++		physical_device.getFeatures2(&rate_query);
++		if (supported_rate.pipelineFragmentShadingRate) {
++			shading_rate.pipelineFragmentShadingRate = VK_TRUE;
++			shading_rate.pNext                       = const_cast<void*>(create_info.pNext);
++			create_info.pNext                        = &shading_rate;
++			graphics.pipeline_shading_rate_enabled   = true;
++		}
++		LOGF("Vulkan pipeline fragment shading rate: %s\n",
++		     graphics.pipeline_shading_rate_enabled ? "enabled" : "unsupported");
++	}
+ 	create_info.pQueueCreateInfos       = &queue_create_info;
+ 	create_info.queueCreateInfoCount    = 1;
+ 	create_info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+@@ -1311,6 +1326,12 @@ void WindowContext::CreateVulkan() {
+ 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+ 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+ 		}
++		// KYTY_VRS_HASHES: the listed pixel shaders run at a coarser shading rate (shaders.cpp).
++		if (const char* vrs = std::getenv("KYTY_VRS_HASHES");
++		    vrs != nullptr && vrs[0] != '\0' &&
++		    HasExtension(available_extensions, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
++			device_extensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
++		}
+ 	}
+ 
+ 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);

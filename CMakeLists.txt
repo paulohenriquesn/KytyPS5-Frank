@@ -190,6 +190,11 @@ if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
+# The emulator's C++ new/delete from mimalloc (3rdparty/mimalloc; main.cpp includes
+# mimalloc-new-delete.h). The GPU thread allocates per draw and dispatch, and the Windows heap was
+# 5-7 % of it in Wolverine's jungle (2026-10-27). malloc/free and the guest's own heaps are left as
+# they are.
+option(KYTY_MIMALLOC "Use mimalloc for the emulator's C++ new/delete" ON)
 
 config_compiler_and_linker()
 
@@ -940,6 +945,10 @@ endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
 configure_macos_guest_address_space(kyty_emulator)
+if (KYTY_MIMALLOC)
+	target_link_libraries(kyty_emulator mimalloc-static)
+	target_compile_definitions(kyty_emulator PRIVATE KYTY_MIMALLOC=1)
+endif()
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound
